@@ -1,38 +1,24 @@
-﻿using LibreHardwareMonitor.Hardware;
+using LibreHardwareMonitor.Hardware;
+using SystemGauge.Controls;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Management;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
-using Line = System.Windows.Shapes.Line;
 using System.Windows.Threading;
 
 namespace SystemGauge
 {
     public partial class MainWindow : Window
     {
-        private const string CpuTemperatureSensor = "/amdcpu/0/temperature/2";
-        private const string CpuClockSensor = "/amdcpu/0/clock/1";
-        private const string CpuFanSensor = "/lpc/nct6687d/0/fan/0";
-        private const string BoardTemperatureSensor = "/lpc/nct6687d/0/temperature/1";
-
-        private const string GpuLoadSensor = "/gpu-nvidia/0/load/0";
-        private const string GpuTemperatureSensor = "/gpu-nvidia/0/temperature/0";
-        private const string GpuClockSensor = "/gpu-nvidia/0/clock/0";
-        private const string GpuFanSensor = "/gpu-nvidia/0/fan/1";
-
-        private const double CpuMaximumClock = 4450.0;
-        private const double CpuMaximumFanSpeed = 2000.0;
-        private const double GpuMaximumClock = 2000.0;
-        private const double GpuMaximumFanSpeed = 2500.0;
-
-        private const string RamDisplayName = "LD4AU016G-3200ST · 16 GB DDR4-3200";
-        private const string SsdDisplayName = "Samsung 980 PRO with Heatsink 1TB";
+        private const double CpuClockCeilingHeadroomMultiplier = 1.2;
+        private const double FallbackCpuNominalClockMhz = 3000.0;
 
         private readonly DispatcherTimer timer;
         private readonly Computer hardwareComputer;
@@ -40,6 +26,19 @@ namespace SystemGauge
         private bool hardwareMonitorOpened;
         private bool hardwareErrorShown;
         private float? cachedBoardTemperature;
+
+        private IHardware? cpuHardware;
+        private IHardware? gpuHardware;
+        private IHardware? boardHardware;
+
+        private double cpuNominalMaxClockMhz;
+        private double? cpuClockCeilingMhz;
+        private double? cpuFanCeilingRpm;
+        private double? gpuClockCeilingMhz;
+        private double? gpuFanCeilingRpm;
+
+        private string ramDisplayName = "RAM";
+        private string ssdDisplayName = "Depolama";
 
         private ulong previousIdleTime;
         private ulong previousKernelTime;
@@ -69,7 +68,7 @@ namespace SystemGauge
             {
                 hardwareComputer.Open();
                 hardwareMonitorOpened = true;
-                SetHardwareNames();
+                CacheHardwareReferences();
             }
             catch (Exception exception)
             {
@@ -79,7 +78,8 @@ namespace SystemGauge
                     exception);
             }
 
-            SetComponentNames();
+            cpuNominalMaxClockMhz = DetectCpuNominalMaxClockMhz();
+            DetectComponentDisplayNames();
             InitializeNetworkSample();
 
             timer = new DispatcherTimer
@@ -102,6 +102,21 @@ namespace SystemGauge
 
             StartWithWindowsToggle.IsChecked = app.StartWithWindows;
             CloseToTrayToggle.IsChecked = app.CloseToTrayOnClose;
+
+            AutoNetworkCapacityToggle.IsChecked = !app.UseManualNetworkCapacity;
+            ManualDownloadCapacityTextBox.Text = app.ManualDownloadCapacityMbps.ToString("0.#");
+            ManualUploadCapacityTextBox.Text = app.ManualUploadCapacityMbps.ToString("0.#");
+            ManualNetworkCapacityPanel.Visibility =
+                app.UseManualNetworkCapacity ? Visibility.Visible : Visibility.Collapsed;
+
+            RadioButton themeRadio = app.ThemePreference switch
+            {
+                ThemePreference.Light => ThemeLightRadio,
+                ThemePreference.Dark => ThemeDarkRadio,
+                _ => ThemeSystemRadio
+            };
+
+            themeRadio.IsChecked = true;
         }
 
         private void StartWithWindowsToggle_Click(
@@ -144,13 +159,127 @@ namespace SystemGauge
                 CloseToTrayToggle.IsChecked == true);
         }
 
+        private void AutoNetworkCapacityToggle_Click(
+            object sender,
+            RoutedEventArgs e)
+        {
+            if (System.Windows.Application.Current is not App app)
+            {
+                return;
+            }
+
+            bool useAuto = AutoNetworkCapacityToggle.IsChecked == true;
+
+            ManualNetworkCapacityPanel.Visibility =
+                useAuto ? Visibility.Collapsed : Visibility.Visible;
+
+            app.SetNetworkCapacitySettings(
+                !useAuto,
+                app.ManualDownloadCapacityMbps,
+                app.ManualUploadCapacityMbps);
+        }
+
+        private void ManualDownloadCapacityTextBox_KeyDown(
+            object sender,
+            System.Windows.Input.KeyEventArgs e)
+        {
+            if (e.Key != System.Windows.Input.Key.Enter)
+            {
+                return;
+            }
+
+            CommitManualDownloadCapacity();
+            System.Windows.Input.Keyboard.ClearFocus();
+        }
+
+        private void ManualDownloadCapacityTextBox_LostFocus(
+            object sender,
+            RoutedEventArgs e)
+        {
+            CommitManualDownloadCapacity();
+        }
+
+        private void ManualUploadCapacityTextBox_KeyDown(
+            object sender,
+            System.Windows.Input.KeyEventArgs e)
+        {
+            if (e.Key != System.Windows.Input.Key.Enter)
+            {
+                return;
+            }
+
+            CommitManualUploadCapacity();
+            System.Windows.Input.Keyboard.ClearFocus();
+        }
+
+        private void ManualUploadCapacityTextBox_LostFocus(
+            object sender,
+            RoutedEventArgs e)
+        {
+            CommitManualUploadCapacity();
+        }
+
+        private void CommitManualDownloadCapacity()
+        {
+            if (System.Windows.Application.Current is not App app)
+            {
+                return;
+            }
+
+            double download = double.TryParse(ManualDownloadCapacityTextBox.Text, out double parsed) && parsed > 0
+                ? parsed
+                : app.ManualDownloadCapacityMbps;
+
+            app.SetNetworkCapacitySettings(true, download, app.ManualUploadCapacityMbps);
+            ManualDownloadCapacityTextBox.Text = app.ManualDownloadCapacityMbps.ToString("0.#");
+        }
+
+        private void CommitManualUploadCapacity()
+        {
+            if (System.Windows.Application.Current is not App app)
+            {
+                return;
+            }
+
+            double upload = double.TryParse(ManualUploadCapacityTextBox.Text, out double parsed) && parsed > 0
+                ? parsed
+                : app.ManualUploadCapacityMbps;
+
+            app.SetNetworkCapacitySettings(true, app.ManualDownloadCapacityMbps, upload);
+            ManualUploadCapacityTextBox.Text = app.ManualUploadCapacityMbps.ToString("0.#");
+        }
+
+        private void ThemeRadio_Checked(
+            object sender,
+            RoutedEventArgs e)
+        {
+            if (System.Windows.Application.Current is not App app ||
+                sender is not RadioButton radio ||
+                radio.IsChecked != true)
+            {
+                return;
+            }
+
+            ThemePreference preference = radio.Name switch
+            {
+                nameof(ThemeLightRadio) => ThemePreference.Light,
+                nameof(ThemeDarkRadio) => ThemePreference.Dark,
+                _ => ThemePreference.System
+            };
+
+            app.SetThemePreference(preference);
+        }
+
         private void Timer_Tick(object? sender, EventArgs e)
         {
             double cpuUsage = GetCpuUsage();
             double gpuUsage = UpdateHardwareValues();
 
-            AnimateGauge(CpuNeedle, CpuNeedleBrush, cpuUsage);
-            AnimateGauge(GpuNeedle, GpuNeedleBrush, gpuUsage);
+            CpuUsageText.Text = $"{cpuUsage:0}%";
+            GpuUsageText.Text = $"{gpuUsage:0}%";
+
+            AnimateGauge(CpuRing, cpuUsage);
+            AnimateGauge(GpuRing, gpuUsage);
 
             UpdateMotherboardCard();
             UpdateRamCard();
@@ -158,18 +287,20 @@ namespace SystemGauge
             UpdateInternetCard();
         }
 
-        private void SetHardwareNames()
+        private void CacheHardwareReferences()
         {
-            IHardware? cpuHardware = hardwareComputer.Hardware
+            cpuHardware = hardwareComputer.Hardware
                 .FirstOrDefault(hardware => hardware.HardwareType == HardwareType.Cpu);
 
-            IHardware? gpuHardware = hardwareComputer.Hardware
-                .FirstOrDefault(hardware =>
+            gpuHardware = hardwareComputer.Hardware
+                .Where(hardware =>
                     hardware.HardwareType == HardwareType.GpuNvidia ||
                     hardware.HardwareType == HardwareType.GpuAmd ||
-                    hardware.HardwareType == HardwareType.GpuIntel);
+                    hardware.HardwareType == HardwareType.GpuIntel)
+                .OrderBy(hardware => hardware.HardwareType == HardwareType.GpuIntel ? 1 : 0)
+                .FirstOrDefault();
 
-            IHardware? boardHardware = hardwareComputer.Hardware
+            boardHardware = hardwareComputer.Hardware
                 .FirstOrDefault(hardware => hardware.HardwareType == HardwareType.Motherboard);
 
             CpuNameText.Text = cpuHardware?.Name ?? "CPU";
@@ -177,10 +308,179 @@ namespace SystemGauge
             BoardTitleText.Text = boardHardware?.Name ?? "ANAKART";
         }
 
-        private void SetComponentNames()
+        private void DetectComponentDisplayNames()
         {
-            RamTitleText.Text = RamDisplayName;
-            SsdTitleText.Text = SsdDisplayName;
+            ramDisplayName = DetectRamDisplayName();
+            ssdDisplayName = DetectSsdDisplayName();
+
+            RamTitleText.Text = ramDisplayName;
+            SsdTitleText.Text = ssdDisplayName;
+        }
+
+        private static double DetectCpuNominalMaxClockMhz()
+        {
+            try
+            {
+                using ManagementObjectSearcher searcher =
+                    new("SELECT MaxClockSpeed FROM Win32_Processor");
+
+                foreach (ManagementBaseObject item in searcher.Get())
+                {
+                    uint? maxClock = TryGetUInt32(item, "MaxClockSpeed");
+
+                    if (maxClock.HasValue && maxClock.Value > 0)
+                    {
+                        return maxClock.Value;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return FallbackCpuNominalClockMhz;
+        }
+
+        private static string DetectRamDisplayName()
+        {
+            try
+            {
+                using ManagementObjectSearcher searcher =
+                    new("SELECT Capacity, Speed, SMBIOSMemoryType, PartNumber FROM Win32_PhysicalMemory");
+
+                List<ManagementBaseObject> modules =
+                    searcher.Get().Cast<ManagementBaseObject>().ToList();
+
+                if (modules.Count == 0)
+                {
+                    return "RAM";
+                }
+
+                ulong totalBytes = modules
+                    .Select(module => TryGetUInt64(module, "Capacity") ?? 0)
+                    .Aggregate(0UL, (sum, value) => sum + value);
+
+                double totalGb = totalBytes / 1024.0 / 1024.0 / 1024.0;
+
+                uint? speed = modules
+                    .Select(module => TryGetUInt32(module, "Speed"))
+                    .FirstOrDefault(value => value.HasValue && value.Value > 0);
+
+                ushort? memoryTypeCode = modules
+                    .Select(module => TryGetUInt16(module, "SMBIOSMemoryType"))
+                    .FirstOrDefault(value => value.HasValue && value.Value > 0);
+
+                string memoryType = MapMemoryType(memoryTypeCode);
+
+                string? partNumber = modules
+                    .Select(module => module["PartNumber"]?.ToString()?.Trim())
+                    .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value));
+
+                string speedSuffix = speed.HasValue ? $"-{speed.Value}" : string.Empty;
+
+                string headline = totalGb > 0
+                    ? $"{totalGb:0.#} GB {memoryType}{speedSuffix}"
+                    : $"{memoryType}{speedSuffix}";
+
+                return string.IsNullOrWhiteSpace(partNumber)
+                    ? headline
+                    : $"{partNumber} · {headline}";
+            }
+            catch
+            {
+                return "RAM";
+            }
+        }
+
+        private static string MapMemoryType(ushort? code)
+        {
+            return code switch
+            {
+                20 => "DDR",
+                21 => "DDR2",
+                24 => "DDR3",
+                26 => "DDR4",
+                34 => "DDR5",
+                _ => "RAM"
+            };
+        }
+
+        private static string DetectSsdDisplayName()
+        {
+            try
+            {
+                string systemRoot =
+                    (Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\")
+                    .TrimEnd('\\');
+
+                using ManagementObjectSearcher diskSearcher =
+                    new("SELECT * FROM Win32_DiskDrive");
+
+                foreach (ManagementObject disk in diskSearcher.Get().Cast<ManagementObject>())
+                {
+                    foreach (ManagementObject partition in disk.GetRelated("Win32_DiskPartition").Cast<ManagementObject>())
+                    {
+                        foreach (ManagementObject logicalDisk in partition.GetRelated("Win32_LogicalDisk").Cast<ManagementObject>())
+                        {
+                            string? deviceId = logicalDisk["DeviceID"]?.ToString();
+
+                            if (string.Equals(deviceId, systemRoot, StringComparison.OrdinalIgnoreCase))
+                            {
+                                string? model = disk["Model"]?.ToString()?.Trim();
+
+                                if (!string.IsNullOrWhiteSpace(model))
+                                {
+                                    return model;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return "Depolama";
+        }
+
+        private static uint? TryGetUInt32(ManagementBaseObject item, string property)
+        {
+            try
+            {
+                object? value = item[property];
+                return value is null ? null : Convert.ToUInt32(value);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static ulong? TryGetUInt64(ManagementBaseObject item, string property)
+        {
+            try
+            {
+                object? value = item[property];
+                return value is null ? null : Convert.ToUInt64(value);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static ushort? TryGetUInt16(ManagementBaseObject item, string property)
+        {
+            try
+            {
+                object? value = item[property];
+                return value is null ? null : Convert.ToUInt16(value);
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private double UpdateHardwareValues()
@@ -193,87 +493,59 @@ namespace SystemGauge
 
             try
             {
-                List<ISensor> sensors = new();
-
                 foreach (IHardware hardware in hardwareComputer.Hardware)
                 {
-                    UpdateAndCollectSensors(hardware, sensors);
+                    UpdateRecursively(hardware);
                 }
 
-                float? cpuTemperature = GetSensorValue(
-                    sensors,
-                    CpuTemperatureSensor,
-                    "/amdcpu/0/",
-                    SensorType.Temperature,
-                    false,
-                    "Core (Tctl/Tdie)",
-                    "CPU Package",
-                    "Package");
+                List<ISensor> cpuSensors = cpuHardware is null
+                    ? new List<ISensor>()
+                    : CollectSensors(cpuHardware);
 
-                float? cpuClock = GetSensorValue(
-                    sensors,
-                    CpuClockSensor,
-                    "/amdcpu/0/",
-                    SensorType.Clock,
-                    false,
-                    "Cores (Average)",
-                    "Core Average");
+                List<ISensor> gpuSensors = gpuHardware is null
+                    ? new List<ISensor>()
+                    : CollectSensors(gpuHardware);
 
-                float? cpuFan = GetSensorValue(
-                    sensors,
-                    CpuFanSensor,
-                    "/lpc/nct6687d/0/",
-                    SensorType.Fan,
-                    false,
-                    "CPU Fan");
+                List<ISensor> boardSensors = boardHardware is null
+                    ? new List<ISensor>()
+                    : CollectSensors(boardHardware);
 
-                float? gpuUsage = GetSensorValue(
-                    sensors,
-                    GpuLoadSensor,
-                    "/gpu-nvidia/0/",
-                    SensorType.Load,
-                    true,
+                ISensor? cpuTemperatureSensor = FindSensor(
+                    cpuSensors, SensorType.Temperature, false,
+                    "Core (Tctl/Tdie)", "CPU Package", "Package", "Core Max", "Core Average");
+
+                ISensor? cpuClockSensor = FindSensor(
+                    cpuSensors, SensorType.Clock, false,
+                    "Cores (Average)", "Core Average", "CPU Core #1", "Bus Speed");
+
+                ISensor? cpuFanSensor = FindSensor(
+                    boardSensors, SensorType.Fan, false,
+                    "CPU Fan", "CPU", "Fan #1", "Fan 1");
+
+                ISensor? gpuLoadSensor = FindSensor(
+                    gpuSensors, SensorType.Load, true,
+                    "GPU Core", "D3D 3D");
+
+                ISensor? gpuTemperatureSensor = FindSensor(
+                    gpuSensors, SensorType.Temperature, false,
+                    "GPU Core", "GPU Hot Spot");
+
+                ISensor? gpuClockSensor = FindSensor(
+                    gpuSensors, SensorType.Clock, true,
                     "GPU Core");
 
-                float? gpuTemperature = GetSensorValue(
-                    sensors,
-                    GpuTemperatureSensor,
-                    "/gpu-nvidia/0/",
-                    SensorType.Temperature,
-                    false,
-                    "GPU Core");
+                ISensor? gpuFanSensor = FindSensor(
+                    gpuSensors, SensorType.Fan, true,
+                    "GPU Fan", "Fan 1");
 
-                float? gpuClock = GetSensorValue(
-                    sensors,
-                    GpuClockSensor,
-                    "/gpu-nvidia/0/",
-                    SensorType.Clock,
-                    true,
-                    "GPU Core");
+                cachedBoardTemperature = FindSensor(
+                    boardSensors, SensorType.Temperature, false,
+                    "System", "Motherboard", "Mainboard", "Chipset")?.Value;
 
-                float? gpuFan = GetSensorValue(
-                    sensors,
-                    GpuFanSensor,
-                    "/gpu-nvidia/0/",
-                    SensorType.Fan,
-                    true,
-                    "GPU Fan");
+                UpdateCpuValues(cpuTemperatureSensor, cpuClockSensor, cpuFanSensor);
+                UpdateGpuValues(gpuTemperatureSensor, gpuClockSensor, gpuFanSensor);
 
-                cachedBoardTemperature = GetSensorValue(
-                    sensors,
-                    BoardTemperatureSensor,
-                    "/lpc/nct6687d/0/",
-                    SensorType.Temperature,
-                    false,
-                    "System",
-                    "Motherboard",
-                    "Mainboard",
-                    "Chipset");
-
-                UpdateCpuValues(cpuTemperature, cpuClock, cpuFan);
-                UpdateGpuValues(gpuTemperature, gpuClock, gpuFan);
-
-                return Math.Clamp(gpuUsage ?? 0, 0, 100);
+                return Math.Clamp(gpuLoadSensor?.Value ?? 0, 0, 100);
             }
             catch (Exception exception)
             {
@@ -287,73 +559,69 @@ namespace SystemGauge
             }
         }
 
-        private static void UpdateAndCollectSensors(
-            IHardware hardware,
-            List<ISensor> sensors)
+        private static void UpdateRecursively(IHardware hardware)
         {
             hardware.Update();
-            sensors.AddRange(hardware.Sensors);
 
             foreach (IHardware subHardware in hardware.SubHardware)
             {
-                UpdateAndCollectSensors(subHardware, sensors);
+                UpdateRecursively(subHardware);
             }
         }
 
-        private static float? GetSensorValue(
+        private static List<ISensor> CollectSensors(IHardware hardware)
+        {
+            List<ISensor> sensors = new();
+
+            void Recurse(IHardware current)
+            {
+                sensors.AddRange(current.Sensors);
+
+                foreach (IHardware subHardware in current.SubHardware)
+                {
+                    Recurse(subHardware);
+                }
+            }
+
+            Recurse(hardware);
+            return sensors;
+        }
+
+        private static ISensor? FindSensor(
             IEnumerable<ISensor> sensors,
-            string exactIdentifier,
-            string identifierPrefix,
             SensorType sensorType,
             bool allowZero,
             params string[] preferredNames)
         {
-            ISensor? exactSensor = sensors.FirstOrDefault(item =>
-                string.Equals(
-                    item.Identifier.ToString(),
-                    exactIdentifier,
-                    StringComparison.OrdinalIgnoreCase));
-
-            if (IsUsableSensorValue(exactSensor?.Value, allowZero))
-            {
-                return exactSensor!.Value;
-            }
-
-            IEnumerable<ISensor> matchingSensors = sensors.Where(item =>
-                item.SensorType == sensorType &&
-                item.Identifier.ToString().StartsWith(
-                    identifierPrefix,
-                    StringComparison.OrdinalIgnoreCase) &&
-                IsUsableSensorValue(item.Value, allowZero));
+            List<ISensor> matchingSensors = sensors
+                .Where(item =>
+                    item.SensorType == sensorType &&
+                    IsUsableSensorValue(item.Value, allowZero))
+                .ToList();
 
             foreach (string preferredName in preferredNames)
             {
                 ISensor? exactNameSensor = matchingSensors.FirstOrDefault(item =>
-                    string.Equals(
-                        item.Name,
-                        preferredName,
-                        StringComparison.OrdinalIgnoreCase));
+                    string.Equals(item.Name, preferredName, StringComparison.OrdinalIgnoreCase));
 
                 if (exactNameSensor is not null)
                 {
-                    return exactNameSensor.Value;
+                    return exactNameSensor;
                 }
             }
 
             foreach (string preferredName in preferredNames)
             {
                 ISensor? partialNameSensor = matchingSensors.FirstOrDefault(item =>
-                    item.Name.Contains(
-                        preferredName,
-                        StringComparison.OrdinalIgnoreCase));
+                    item.Name.Contains(preferredName, StringComparison.OrdinalIgnoreCase));
 
                 if (partialNameSensor is not null)
                 {
-                    return partialNameSensor.Value;
+                    return partialNameSensor;
                 }
             }
 
-            return matchingSensors.FirstOrDefault()?.Value;
+            return matchingSensors.FirstOrDefault();
         }
 
         private static bool IsUsableSensorValue(
@@ -372,15 +640,39 @@ namespace SystemGauge
                 : value.Value > 0;
         }
 
-        private void UpdateCpuValues(
-            float? temperature,
-            float? clock,
-            float? fan)
+        private double UpdateCeiling(
+            ref double? ceilingField,
+            float currentValue,
+            float? sensorMax,
+            double minimumSeed)
         {
-            if (temperature.HasValue)
+            double candidateFromMax = sensorMax.HasValue && sensorMax.Value > 0
+                ? sensorMax.Value * 1.03
+                : 0;
+
+            double candidateFromCurrent = currentValue > 0
+                ? currentValue * 1.1
+                : 0;
+
+            double candidate = Math.Max(Math.Max(candidateFromMax, candidateFromCurrent), minimumSeed);
+
+            if (!ceilingField.HasValue || candidate > ceilingField.Value)
             {
-                CpuTemperatureText.Text = $"{temperature.Value:0} °C";
-                AnimateLinearBar(CpuTemperatureBar, CpuTemperatureBrush, temperature.Value);
+                ceilingField = candidate;
+            }
+
+            return ceilingField.Value;
+        }
+
+        private void UpdateCpuValues(
+            ISensor? temperatureSensor,
+            ISensor? clockSensor,
+            ISensor? fanSensor)
+        {
+            if (temperatureSensor?.Value is float temperature)
+            {
+                CpuTemperatureText.Text = $"{temperature:0} °C";
+                AnimateLinearBar(CpuTemperatureBar, CpuTemperatureBrush, temperature);
             }
             else
             {
@@ -388,13 +680,16 @@ namespace SystemGauge
                 AnimateLinearBar(CpuTemperatureBar, CpuTemperatureBrush, 0);
             }
 
-            if (clock.HasValue)
+            if (clockSensor?.Value is float clock)
             {
-                CpuClockText.Text = $"{clock.Value / 1000.0:0.00} GHz";
-                AnimateLinearBar(
-                    CpuClockBar,
-                    CpuClockBrush,
-                    clock.Value / CpuMaximumClock * 100.0);
+                double ceiling = UpdateCeiling(
+                    ref cpuClockCeilingMhz,
+                    clock,
+                    clockSensor.Max,
+                    cpuNominalMaxClockMhz * CpuClockCeilingHeadroomMultiplier);
+
+                CpuClockText.Text = $"{clock / 1000.0:0.00} GHz";
+                AnimateLinearBar(CpuClockBar, CpuClockBrush, clock / ceiling * 100.0);
             }
             else
             {
@@ -402,13 +697,12 @@ namespace SystemGauge
                 AnimateLinearBar(CpuClockBar, CpuClockBrush, 0);
             }
 
-            if (fan.HasValue)
+            if (fanSensor?.Value is float fan)
             {
-                CpuFanText.Text = $"{fan.Value:0} RPM";
-                AnimateLinearBar(
-                    CpuFanBar,
-                    CpuFanBrush,
-                    fan.Value / CpuMaximumFanSpeed * 100.0);
+                double ceiling = UpdateCeiling(ref cpuFanCeilingRpm, fan, fanSensor.Max, 800);
+
+                CpuFanText.Text = $"{fan:0} RPM";
+                AnimateLinearBar(CpuFanBar, CpuFanBrush, fan / ceiling * 100.0);
             }
             else
             {
@@ -418,14 +712,14 @@ namespace SystemGauge
         }
 
         private void UpdateGpuValues(
-            float? temperature,
-            float? clock,
-            float? fan)
+            ISensor? temperatureSensor,
+            ISensor? clockSensor,
+            ISensor? fanSensor)
         {
-            if (temperature.HasValue)
+            if (temperatureSensor?.Value is float temperature)
             {
-                GpuTemperatureText.Text = $"{temperature.Value:0} °C";
-                AnimateLinearBar(GpuTemperatureBar, GpuTemperatureBrush, temperature.Value);
+                GpuTemperatureText.Text = $"{temperature:0} °C";
+                AnimateLinearBar(GpuTemperatureBar, GpuTemperatureBrush, temperature);
             }
             else
             {
@@ -433,13 +727,12 @@ namespace SystemGauge
                 AnimateLinearBar(GpuTemperatureBar, GpuTemperatureBrush, 0);
             }
 
-            if (clock.HasValue)
+            if (clockSensor?.Value is float clock)
             {
-                GpuClockText.Text = $"{clock.Value / 1000.0:0.00} GHz";
-                AnimateLinearBar(
-                    GpuClockBar,
-                    GpuClockBrush,
-                    clock.Value / GpuMaximumClock * 100.0);
+                double ceiling = UpdateCeiling(ref gpuClockCeilingMhz, clock, clockSensor.Max, 300);
+
+                GpuClockText.Text = $"{clock / 1000.0:0.00} GHz";
+                AnimateLinearBar(GpuClockBar, GpuClockBrush, clock / ceiling * 100.0);
             }
             else
             {
@@ -447,13 +740,12 @@ namespace SystemGauge
                 AnimateLinearBar(GpuClockBar, GpuClockBrush, 0);
             }
 
-            if (fan.HasValue)
+            if (fanSensor?.Value is float fan)
             {
-                GpuFanText.Text = $"{fan.Value:0} RPM";
-                AnimateLinearBar(
-                    GpuFanBar,
-                    GpuFanBrush,
-                    fan.Value / GpuMaximumFanSpeed * 100.0);
+                double ceiling = UpdateCeiling(ref gpuFanCeilingRpm, fan, fanSensor.Max, 500);
+
+                GpuFanText.Text = $"{fan:0} RPM";
+                AnimateLinearBar(GpuFanBar, GpuFanBrush, fan / ceiling * 100.0);
             }
             else
             {
@@ -594,8 +886,18 @@ namespace SystemGauge
             }
         }
 
-        private double GetNetworkCapacityMbPerSecond()
+        private double GetNetworkCapacityMbPerSecond(bool isDownload)
         {
+            if (System.Windows.Application.Current is App app &&
+                app.UseManualNetworkCapacity)
+            {
+                double manualMbps = isDownload
+                    ? app.ManualDownloadCapacityMbps
+                    : app.ManualUploadCapacityMbps;
+
+                return Math.Max(manualMbps / 8.0, 0.1);
+            }
+
             try
             {
                 if (activeNetworkInterface is null || activeNetworkInterface.Speed <= 0)
@@ -633,17 +935,18 @@ namespace SystemGauge
             DownloadValueText.Text = $"{downloadMb:0.00} MB/s";
             UploadValueText.Text = $"{uploadMb:0.00} MB/s";
 
-            double capacity = GetNetworkCapacityMbPerSecond();
+            double downloadCapacity = GetNetworkCapacityMbPerSecond(isDownload: true);
+            double uploadCapacity = GetNetworkCapacityMbPerSecond(isDownload: false);
 
             AnimateLinearBar(
                 DownloadBar,
                 DownloadBrush,
-                downloadMb / capacity * 100.0);
+                downloadMb / downloadCapacity * 100.0);
 
             AnimateLinearBar(
                 UploadBar,
                 UploadBrush,
-                uploadMb / capacity * 100.0);
+                uploadMb / uploadCapacity * 100.0);
 
             previousBytesReceived = currentReceived;
             previousBytesSent = currentSent;
@@ -651,35 +954,20 @@ namespace SystemGauge
         }
 
         private static void AnimateGauge(
-            Line needle,
-            SolidColorBrush needleBrush,
+            RingGauge ring,
             double usage)
         {
-            AnimateNeedle(needle, usage);
-            AnimateColor(needleBrush, usage);
-        }
-
-        private static void AnimateNeedle(
-            Line needle,
-            double usage)
-        {
-            if (needle.RenderTransform is not RotateTransform rotation)
-            {
-                return;
-            }
-
             usage = Math.Clamp(usage, 0, 100);
 
-            double targetAngle = 180 + (usage / 100.0 * 270);
-            double currentAngle = rotation.Angle;
+            double currentValue = ring.Value;
 
-            rotation.BeginAnimation(RotateTransform.AngleProperty, null);
-            rotation.Angle = currentAngle;
+            ring.BeginAnimation(RingGauge.ValueProperty, null);
+            ring.Value = currentValue;
 
             DoubleAnimation animation = new()
             {
-                From = currentAngle,
-                To = targetAngle,
+                From = currentValue,
+                To = usage,
                 Duration = TimeSpan.FromMilliseconds(450),
                 EasingFunction = new CubicEase
                 {
@@ -687,10 +975,12 @@ namespace SystemGauge
                 }
             };
 
-            rotation.BeginAnimation(
-                RotateTransform.AngleProperty,
+            ring.BeginAnimation(
+                RingGauge.ValueProperty,
                 animation,
                 HandoffBehavior.SnapshotAndReplace);
+
+            AnimateColor(ring.ArcBrush, usage);
         }
 
         private static void AnimateLinearBar(
@@ -753,14 +1043,19 @@ namespace SystemGauge
 
         private static Color GetGaugeColor(double percentage)
         {
-            Color green = Color.FromRgb(0, 200, 83);
-            Color red = Color.FromRgb(255, 31, 45);
+            Color low = System.Windows.Application.Current.TryFindResource("MutedColor") is Color mutedColor
+                ? mutedColor
+                : Colors.Gray;
+
+            Color high = System.Windows.Application.Current.TryFindResource("AccentColor") is Color accentColor
+                ? accentColor
+                : Colors.OrangeRed;
 
             double amount = Math.Clamp(percentage / 100.0, 0, 1);
 
-            byte redValue = (byte)(green.R + ((red.R - green.R) * amount));
-            byte greenValue = (byte)(green.G + ((red.G - green.G) * amount));
-            byte blueValue = (byte)(green.B + ((red.B - green.B) * amount));
+            byte redValue = (byte)(low.R + ((high.R - low.R) * amount));
+            byte greenValue = (byte)(low.G + ((high.G - low.G) * amount));
+            byte blueValue = (byte)(low.B + ((high.B - low.B) * amount));
 
             return Color.FromRgb(redValue, greenValue, blueValue);
         }

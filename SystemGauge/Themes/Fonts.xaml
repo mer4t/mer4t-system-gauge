@@ -1,0 +1,11 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <FontFamily x:Key="SerifFontFamily">./Fonts/#Merriweather Light 18pt</FontFamily>
+    <FontFamily x:Key="SerifBlackFontFamily">./Fonts/#Merriweather Light 18pt Black</FontFamily>
+
+    <FontFamily x:Key="SansFontFamily">./Fonts/#Inter</FontFamily>
+    <FontFamily x:Key="SansMediumFontFamily">./Fonts/#Inter Medium</FontFamily>
+    <FontFamily x:Key="SansSemiBoldFontFamily">./Fonts/#Inter SemiBold</FontFamily>
+
+</ResourceDictionary>

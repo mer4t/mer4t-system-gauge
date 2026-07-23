@@ -38,4 +38,8 @@
 		<Resource Include="SystemGauge.ico" />
 	</ItemGroup>
 
+	<ItemGroup>
+		<Resource Include="Fonts\*.ttf" />
+	</ItemGroup>
+
 </Project>

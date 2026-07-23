@@ -8,8 +8,25 @@ using System.Windows;
 
 namespace SystemGauge
 {
+    public enum ThemePreference
+    {
+        System,
+        Light,
+        Dark
+    }
+
     public partial class App : System.Windows.Application
     {
+        private const string PersonalizeRegistryPath =
+            @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+        private const string LightThemeRegistryValueName =
+            "AppsUseLightTheme";
+
+        private static readonly Uri LightThemeSource =
+            new("Themes/LightTheme.xaml", UriKind.Relative);
+        private static readonly Uri DarkThemeSource =
+            new("Themes/DarkTheme.xaml", UriKind.Relative);
+
         private const string StartupArgument = "--startup";
         private const string StartupRegistryPath =
             @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -42,12 +59,24 @@ namespace SystemGauge
 
         public bool CloseToTrayOnClose { get; private set; }
 
+        public ThemePreference ThemePreference { get; private set; }
+
+        public bool UseManualNetworkCapacity { get; private set; }
+
+        public double ManualDownloadCapacityMbps { get; private set; } = 100;
+
+        public double ManualUploadCapacityMbps { get; private set; } = 20;
+
         protected override void OnStartup(
             StartupEventArgs e)
         {
             base.OnStartup(e);
 
             LoadSettings();
+            ApplyTheme();
+
+            SystemEvents.UserPreferenceChanged +=
+                SystemEvents_UserPreferenceChanged;
 
             if (StartWithWindows)
             {
@@ -109,8 +138,100 @@ namespace SystemGauge
         protected override void OnExit(
             ExitEventArgs e)
         {
+            SystemEvents.UserPreferenceChanged -=
+                SystemEvents_UserPreferenceChanged;
+
             DisposeTrayIcon();
             base.OnExit(e);
+        }
+
+        public void SetThemePreference(
+            ThemePreference preference)
+        {
+            ThemePreference = preference;
+
+            SaveSettings();
+            ApplyTheme();
+        }
+
+        private void SystemEvents_UserPreferenceChanged(
+            object? sender,
+            UserPreferenceChangedEventArgs e)
+        {
+            if (ThemePreference != ThemePreference.System)
+            {
+                return;
+            }
+
+            if (e.Category != UserPreferenceCategory.General &&
+                e.Category != UserPreferenceCategory.VisualStyle)
+            {
+                return;
+            }
+
+            Dispatcher.Invoke(ApplyTheme);
+        }
+
+        private void ApplyTheme()
+        {
+            bool useLightTheme = ThemePreference switch
+            {
+                ThemePreference.Light => true,
+                ThemePreference.Dark => false,
+                _ => IsWindowsLightThemeEnabled()
+            };
+
+            Uri themeSource =
+                useLightTheme
+                    ? LightThemeSource
+                    : DarkThemeSource;
+
+            ResourceDictionary themeDictionary =
+                new()
+                {
+                    Source = themeSource
+                };
+
+            ResourceDictionary root = Resources;
+
+            int existingThemeIndex = root.MergedDictionaries
+                .ToList()
+                .FindIndex(dictionary =>
+                    dictionary.Source == LightThemeSource ||
+                    dictionary.Source == DarkThemeSource);
+
+            if (existingThemeIndex >= 0)
+            {
+                root.MergedDictionaries[existingThemeIndex] = themeDictionary;
+            }
+            else
+            {
+                root.MergedDictionaries.Add(themeDictionary);
+            }
+        }
+
+        private static bool IsWindowsLightThemeEnabled()
+        {
+            try
+            {
+                using RegistryKey? key =
+                    Registry.CurrentUser.OpenSubKey(
+                        PersonalizeRegistryPath);
+
+                object? value =
+                    key?.GetValue(LightThemeRegistryValueName);
+
+                if (value is int intValue)
+                {
+                    return intValue != 0;
+                }
+
+                return true;
+            }
+            catch
+            {
+                return true;
+            }
         }
 
         public bool SetStartWithWindows(
@@ -138,6 +259,26 @@ namespace SystemGauge
         {
             CloseToTrayOnClose =
                 enabled;
+
+            SaveSettings();
+        }
+
+        public void SetNetworkCapacitySettings(
+            bool useManual,
+            double downloadMbps,
+            double uploadMbps)
+        {
+            UseManualNetworkCapacity = useManual;
+
+            if (downloadMbps > 0)
+            {
+                ManualDownloadCapacityMbps = downloadMbps;
+            }
+
+            if (uploadMbps > 0)
+            {
+                ManualUploadCapacityMbps = uploadMbps;
+            }
 
             SaveSettings();
         }
@@ -324,6 +465,10 @@ namespace SystemGauge
         {
             StartWithWindows = false;
             CloseToTrayOnClose = false;
+            ThemePreference = ThemePreference.System;
+            UseManualNetworkCapacity = false;
+            ManualDownloadCapacityMbps = 100;
+            ManualUploadCapacityMbps = 20;
 
             try
             {
@@ -353,11 +498,35 @@ namespace SystemGauge
 
                 CloseToTrayOnClose =
                     settings.CloseToTrayOnClose;
+
+                ThemePreference =
+                    Enum.TryParse(
+                        settings.ThemePreference,
+                        out ThemePreference parsedPreference)
+                        ? parsedPreference
+                        : ThemePreference.System;
+
+                UseManualNetworkCapacity =
+                    settings.UseManualNetworkCapacity;
+
+                ManualDownloadCapacityMbps =
+                    settings.ManualDownloadCapacityMbps > 0
+                        ? settings.ManualDownloadCapacityMbps
+                        : 100;
+
+                ManualUploadCapacityMbps =
+                    settings.ManualUploadCapacityMbps > 0
+                        ? settings.ManualUploadCapacityMbps
+                        : 20;
             }
             catch
             {
                 StartWithWindows = false;
                 CloseToTrayOnClose = false;
+                ThemePreference = ThemePreference.System;
+                UseManualNetworkCapacity = false;
+                ManualDownloadCapacityMbps = 100;
+                ManualUploadCapacityMbps = 20;
             }
         }
 
@@ -375,7 +544,19 @@ namespace SystemGauge
                             StartWithWindows,
 
                         CloseToTrayOnClose =
-                            CloseToTrayOnClose
+                            CloseToTrayOnClose,
+
+                        ThemePreference =
+                            ThemePreference.ToString(),
+
+                        UseManualNetworkCapacity =
+                            UseManualNetworkCapacity,
+
+                        ManualDownloadCapacityMbps =
+                            ManualDownloadCapacityMbps,
+
+                        ManualUploadCapacityMbps =
+                            ManualUploadCapacityMbps
                     };
 
                 string json =
@@ -617,6 +798,14 @@ namespace SystemGauge
             public bool StartWithWindows { get; set; }
 
             public bool CloseToTrayOnClose { get; set; }
+
+            public string ThemePreference { get; set; } = "System";
+
+            public bool UseManualNetworkCapacity { get; set; }
+
+            public double ManualDownloadCapacityMbps { get; set; } = 100;
+
+            public double ManualUploadCapacityMbps { get; set; } = 20;
         }
 
         private sealed class WindowPlacementData
