@@ -41,6 +41,13 @@ Uygulamayı çalıştırmadan önce **donanım sensörlerini kullanan diğer uyg
 
 Sağ üstteki dişli simgesinden temayı (Sistem / Açık / Koyu) değiştirebilir, Windows ile başlatma ve sistem tepsisine küçültme ayarlarını yönetebilir, ağ hızı yüzdesini otomatik ya da kendi gireceğin maksimum hıza göre hesaplatabilirsin.
 
+## Kurulum
+
+1. Releases bölümünden son sürümü indirin.
+2. İndirilen dosyayı çalıştırın.
+3. Uygulama ayarlarını yapılandırın.
+4. Başlat düğmesine basın.
+
 ## Geliştirici
 
 **mer4t**
