@@ -270,6 +270,17 @@ namespace SystemGauge
             app.SetThemePreference(preference);
         }
 
+        private void MainWindow_PreviewKeyDown(
+            object sender,
+            System.Windows.Input.KeyEventArgs e)
+        {
+            if (e.Key == System.Windows.Input.Key.Escape &&
+                SettingsButton.IsChecked == true)
+            {
+                SettingsButton.IsChecked = false;
+            }
+        }
+
         private void Timer_Tick(object? sender, EventArgs e)
         {
             double cpuUsage = GetCpuUsage();
